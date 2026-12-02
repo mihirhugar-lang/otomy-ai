@@ -3463,22 +3463,28 @@ async function _attachDashboardMasterRows(controlData,from,to){
   // Use the same Customer/Vendor page sources until the canonical snapshot is
   // available, keeping the selected dashboard range correct in that window.
   if(Array.isArray(controlData?.customer_page_rows)&&Array.isArray(controlData?.vendor_page_rows))return controlData;
-  const [customers,vendors,payments,ledgerSummary]=await Promise.all([
-    api(`/api/customers/?active_only=false&from_date=${from}&to_date=${to}&as_of=${to}`).catch(()=>null),
-    api(`/api/vendors/?active_only=false&as_of=${to}`).catch(()=>null),
-    api(`/api/vendors/payments/?from_date=${from}&to_date=${to}`).catch(()=>null),
-    api('/api/vendors/ledger-summary').catch(()=>null),
+  const needVendors=!Array.isArray(controlData.vendor_page_rows);
+  const [customers,datedVendors,payments]=await Promise.all([
+    Array.isArray(controlData.customer_page_rows)?null:api(`/api/customers/?active_only=false&from_date=${from}&to_date=${to}&as_of=${to}`).catch(()=>null),
+    needVendors?api(`/api/vendors/?active_only=false&as_of=${to}`).catch(()=>null):null,
+    needVendors?api(`/api/vendors/payments/?from_date=${from}&to_date=${to}`).catch(()=>null):null,
   ]);
   if(!Array.isArray(controlData.customer_page_rows)&&Array.isArray(customers))controlData.customer_page_rows=customers;
-  if(!Array.isArray(controlData.vendor_page_rows)&&Array.isArray(vendors)){
+  if(needVendors){
+    // Custom dates can lack a dated supplier master. Use the current identities
+    // to join dated transactions and leave unavailable closing figures blank.
+    const hasDatedVendors=Array.isArray(datedVendors);
+    const vendors=hasDatedVendors?datedVendors:await api('/api/vendors/?active_only=false').catch(()=>null);
+    if(!Array.isArray(vendors))return controlData;
     const paidByVendor=new Map();
     (payments||[]).forEach(payment=>{const key=_vendorRangeKey(payment);paidByVendor.set(key,(paidByVendor.get(key)||0)+_num(payment.amount));});
-    const ledgers=ledgerSummary?.ledgers||{};
-    controlData.vendor_page_rows=vendors.map(row=>{
-      const entries=ledgers[String(row.id)]||[];
-      const purchased=entries.filter(entry=>entry.type==='purchase'&&String(entry.date||'').slice(0,10)>=from&&String(entry.date||'').slice(0,10)<=to).reduce((sum,entry)=>sum+_num(entry.credit??entry.amount),0);
-      return {...row,range_purchased:purchased,range_paid:paidByVendor.get(_vendorRangeKey(row))||0};
-    });
+    const purchases=await _vendorPurchasesInRange(vendors.filter(row=>row.active!==false),from,to).catch(()=>null);
+    controlData.vendor_page_rows=vendors.map(row=>({
+      ...row,
+      ...(!hasDatedVendors?{total_payments:null,age_0_15:null,age_16_30:null,age_31_45:null,age_45_plus:null,payable:null}:{}),
+      range_purchased:purchases?(purchases.get(String(row.id))||0):null,
+      range_paid:paidByVendor.get(_vendorRangeKey(row))||0,
+    }));
   }
   return controlData;
 }
@@ -3853,18 +3859,15 @@ async function renderControlRoom(data,target=document.getElementById('control-ro
     const color=outstanding>100000?'#c62828':outstanding>0?'#e65100':'#2e7d32';
     return `<tr><td>${esc(row.name||'Customer')}</td><td style="color:#2e7d32;font-weight:700;text-align:right">${fmtINR(customerCollection(row))}</td><td style="color:#1565c0;font-weight:700;text-align:right">${fmtINR(row.range_total_sales||0)}</td><td style="color:#b45309;font-weight:700;text-align:right">${fmtINR(aging.age0to15)}</td><td style="color:#c62828;font-weight:700;text-align:right">${fmtINR(aging.age16to30)}</td><td style="color:#ad1457;font-weight:700;text-align:right">${fmtINR(aging.age31to45)}</td><td style="color:#6a1b9a;font-weight:700;text-align:right">${fmtINR(aging.age46plus)}</td><td style="color:${color};font-weight:700;text-align:right">${fmtINR(outstanding)}</td></tr>`;
   }).join('')||'<tr><td colspan="8" class="empty">No customers</td></tr>';
-  const vendorPageData=(data.vendor_page_rows||[]).filter(row=>row.active!==false&&(_num(row.range_purchased)>0||_num(row.range_paid)>0));
-  const vendorTotals={
-    range_purchased:vendorPageData.reduce((sum,row)=>sum+_num(row.range_purchased),0), range_paid:vendorPageData.reduce((sum,row)=>sum+_num(row.range_paid),0),
-    total_purchases:vendorPageData.reduce((sum,row)=>sum+_num(row.total_purchases),0), total_payments:vendorPageData.reduce((sum,row)=>sum+_num(row.total_payments),0),
-    age_0_15:vendorPageData.reduce((sum,row)=>sum+_num(row.age_0_15),0), age_16_30:vendorPageData.reduce((sum,row)=>sum+_num(row.age_16_30),0),
-    age_31_45:vendorPageData.reduce((sum,row)=>sum+_num(row.age_31_45),0), age_45_plus:vendorPageData.reduce((sum,row)=>sum+_num(row.age_45_plus),0), payable:vendorPageData.reduce((sum,row)=>sum+_num(row.payable),0),
-  };
+  const activeVendors=(data.vendor_page_rows||[]).filter(row=>row.active!==false);
+  const vendorPageData=activeVendors.filter(row=>_num(row.range_purchased)!==0||_num(row.range_paid)>0);
+  const formatVendorAmount=value=>value===null?'—':fmtINR(_num(value));
+  const vendorTotal=field=>activeVendors.some(row=>row[field]===null)?'—':formatVendorAmount(vendorPageData.reduce((sum,row)=>sum+_num(row[field]),0));
   const vendorPaymentRows=vendorPageData.map(row=>{
     const payable=_num(row.payable);
     const color=payable>500000?'#c62828':payable>0?'#e65100':'#2e7d32';
-    return `<tr><td>${esc(row.name||'Vendor')}</td><td style="color:#1565c0;font-weight:700;text-align:right">${fmtINR(row.range_purchased||0)}</td><td style="color:#2e7d32;font-weight:700;text-align:right">${fmtINR(row.range_paid||0)}</td><td style="text-align:right">${fmtINR(row.total_purchases||0)}</td><td style="text-align:right">${fmtINR(row.total_payments||0)}</td><td style="text-align:right">${fmtINR(row.age_0_15||0)}</td><td style="text-align:right">${fmtINR(row.age_16_30||0)}</td><td style="text-align:right">${fmtINR(row.age_31_45||0)}</td><td style="color:#c62828;font-weight:700;text-align:right">${fmtINR(row.age_45_plus||0)}</td><td style="color:${color};font-weight:700;text-align:right">${fmtINR(payable)}</td></tr>`;
-  }).join('')||'<tr><td colspan="10" class="empty">No vendors</td></tr>';
+    return `<tr><td>${esc(row.name||'Vendor')}</td><td style="color:#1565c0;font-weight:700;text-align:right">${formatVendorAmount(row.range_purchased)}</td><td style="color:#2e7d32;font-weight:700;text-align:right">${formatVendorAmount(row.range_paid)}</td><td style="text-align:right">${formatVendorAmount(row.total_payments)}</td><td style="text-align:right">${formatVendorAmount(row.age_0_15)}</td><td style="text-align:right">${formatVendorAmount(row.age_16_30)}</td><td style="text-align:right">${formatVendorAmount(row.age_31_45)}</td><td style="color:#c62828;font-weight:700;text-align:right">${formatVendorAmount(row.age_45_plus)}</td><td style="color:${color};font-weight:700;text-align:right">${formatVendorAmount(row.payable)}</td></tr>`;
+  }).join('')||'<tr><td colspan="9" class="empty">No vendors</td></tr>';
   const salesTotals=data.customer_sales_totals||{};
   // GST Tax Money is bank money available to pay GST: customer bank receipts
   // plus native Loctell cash-to-bank contra deposits. The contra is not sales,
@@ -3991,11 +3994,11 @@ async function renderControlRoom(data,target=document.getElementById('control-ro
       <h3>Vendor Payments <span style="font-size:12px;font-weight:400;color:#c2610c">— ${esc(data.period.from)} to ${esc(data.period.to)}</span><button class="print-btn no-print" style="display:inline-flex;margin-left:10px;font-size:11px" onclick="printSection('Vendor Payments','dash-vendor-payments-card')">Print / PDF</button></h3>
       <div class="report-table-wrap">
         <table class="report-table dashboard-vendor-payments-table">
-          <thead><tr><th>Vendor</th><th style="text-align:right">Purchased in Range</th><th style="text-align:right">Paid in Range</th><th style="text-align:right">Purchases</th><th style="text-align:right">Payments Made</th><th style="text-align:right">Payable 0–15 Days</th><th style="text-align:right">Payable 16–30 Days</th><th style="text-align:right">Payable 31–45 Days</th><th style="text-align:right">Payable 45+ Days</th><th style="text-align:right">Payable</th></tr></thead>
-          <tbody>${vendorPaymentRows}</tbody><tfoot><tr><td><strong>Total (${vendorPageData.length})</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.range_purchased)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.range_paid)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.total_purchases)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.total_payments)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.age_0_15)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.age_16_30)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.age_31_45)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.age_45_plus)}</strong></td><td style="text-align:right"><strong>${fmtINR(vendorTotals.payable)}</strong></td></tr></tfoot>
+          <thead><tr><th>Vendor</th><th style="text-align:right">Purchased in Range</th><th style="text-align:right">Paid in Range</th><th style="text-align:right">Payments Made</th><th style="text-align:right">Payable 0–15 Days</th><th style="text-align:right">Payable 16–30 Days</th><th style="text-align:right">Payable 31–45 Days</th><th style="text-align:right">Payable 45+ Days</th><th style="text-align:right">Payable</th></tr></thead>
+          <tbody>${vendorPaymentRows}</tbody><tfoot><tr><td><strong>Total (${vendorPageData.length})</strong></td>${['range_purchased','range_paid','total_payments','age_0_15','age_16_30','age_31_45','age_45_plus','payable'].map(field=>`<td style="text-align:right"><strong>${vendorTotal(field)}</strong></td>`).join('')}</tr></tfoot>
         </table>
       </div>
-      <div class="metric-note">Matches the Vendor page: supplier payments made in the selected range, with the selected-end payable balance.</div>
+      <div class="metric-note">${activeVendors.some(row=>row.payable===null)?'Closing balances are unavailable for this end date.':'Payables are shown as of the selected end date.'}${activeVendors.some(row=>row.range_purchased===null)?' Supplier purchase data is unavailable for this range.':''}</div>
     </div>
     <div class="card print-section" id="dash-bank-book-card"><h3 class="cashbook-title">🏦 Bank Book <span style="font-size:12px;font-weight:400;color:#c2610c">— ${esc(data.period.from)} to ${esc(data.period.to)}</span><button class="print-btn no-print" style="display:inline-flex;margin-left:10px;font-size:11px" onclick="printSection('Bank Book','dash-bank-book-card')">Print / PDF</button></h3><div class="tbl-wrap" id="dash-bank-book" style="max-height:520px;overflow:auto"></div></div>
     <div class="card print-section" id="dash-cash-book-card"><h3 class="cashbook-title">💵 Cash Book <span style="font-size:12px;font-weight:400;color:#c2610c">— ${esc(data.period.from)} to ${esc(data.period.to)}</span><button class="print-btn no-print" style="display:inline-flex;margin-left:10px;font-size:11px" onclick="printSection('Cash Book','dash-cash-book-card')">Print / PDF</button></h3><div class="tbl-wrap" id="dash-cash-book" style="max-height:520px;overflow:auto"></div></div>
@@ -4379,22 +4382,25 @@ async function addVendor(){
 }
 async function _vendorPurchasesInRange(vendors,from,to){
   const inRange=row=>{const d=String(row.date||'').slice(0,10);return d>=from&&d<=to;};
+  const totalPurchases=entries=>entries.filter(entry=>entry.type==='purchase'&&inRange(entry)).reduce((sum,entry)=>sum+_num(entry.credit??entry.amount),0);
   try{
     // One R2 summary read replaces one supplier-ledger request per vendor.
     // It uses the same canonical ledger rows and range formula as before.
     const summary=await api('/api/vendors/ledger-summary');
-    const ledgers=summary?.ledgers||{};
+    const ledgers=summary?.ledgers;
+    if(!ledgers)throw new Error('Supplier ledger summary is unavailable');
     return new Map(vendors.filter(row=>Number.isInteger(Number(row.id))).map(row=>{
-      const entries=ledgers[String(row.id)]||[];
-      const amount=entries.filter(entry=>entry.type==='purchase'&&inRange(entry)).reduce((sum,entry)=>sum+_num(entry.credit??entry.amount),0);
-      return [String(row.id),amount];
+      const ledger=ledgers[String(row.id)];
+      // Localhost returns entry arrays. Otomy stores complete ledger objects.
+      const entries=Array.isArray(ledger)?ledger:ledger?.entries||[];
+      return [String(row.id),totalPurchases(entries)];
     }));
   }catch(_summaryError){
     // Keep the prior exact path during the short interval before the first
     // data sync publishes the new summary object.
     const purchases=await Promise.all(vendors.filter(row=>Number.isInteger(Number(row.id))).map(async row=>{
       const ledger=await api(`/api/vendors/ledger/${row.id}`);
-      return [String(row.id),(ledger.entries||[]).filter(entry=>entry.type==='purchase'&&inRange(entry)).reduce((sum,entry)=>sum+_num(entry.credit??entry.amount),0)];
+      return [String(row.id),totalPurchases(ledger.entries||[])];
     }));
     return new Map(purchases);
   }

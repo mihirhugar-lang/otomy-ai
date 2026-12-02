@@ -77,4 +77,72 @@ assert.equal(context._page.machines,3);
 assert.match(html,/if\(el\.dataset\.rangeFrom&&el\.dataset\.rangeTo\)dateRange=/);
 assert.match(html,/\[15,30,60,90\]/);
 assert.match(html,/<option value="custom">Custom dates<\/option>/);
-console.log('Dashboard block ranges: grouping, balances, independent state and PDF date wiring passed.');
+
+const vendorFunctions=[
+  ['async function _attachDashboardMasterRows(', 'async function loadDash('],
+  ['async function _vendorPurchasesInRange(', 'let _vendorLoadToken='],
+  ['async function renderControlRoom(', '// ── Sales'],
+].map(([first,last])=>{
+  const from=html.indexOf(first),to=html.indexOf(last,from);
+  assert(from>=0&&to>from,`${first} exists`);
+  return html.slice(from,to);
+}).join('\n');
+context._customerCollection=()=>0;
+runInNewContext(vendorFunctions,context);
+
+const period={from:'2026-10-28',to:'2026-11-05'};
+const supplier={id:1,erp_supplier_id:'460',name:'Supplier',active:true,total_purchases:6900,total_payments:6000,payable:900};
+const entries=[
+  {type:'purchase',date:'2026-10-27',credit:5000},
+  {type:'purchase',date:'2026-10-28',credit:120},
+  {type:'payment',date:'2026-11-03',debit:50,amount:50},
+  {type:'purchase',date:'2026-11-05T08:00:00',amount:80},
+  {type:'purchase',date:'2026-11-06',credit:1700},
+];
+let ledgerSummary={ledgers:{1:{entries}}};
+let hasDatedVendors=true;
+context.api=async url=>{
+  if(url==='/api/vendors/ledger-summary'&&ledgerSummary)return ledgerSummary;
+  if(url==='/api/vendors/ledger/1')return {entries};
+  if(url.startsWith('/api/vendors/?')&&(hasDatedVendors||!url.includes('&as_of=')))return [supplier];
+  if(url===`/api/vendors/payments/?from_date=${period.from}&to_date=${period.to}`)return [{erp_supplier_id:'460',amount:50}];
+  throw new Error(`Missing snapshot for ${url}`);
+};
+const renderVendorTable=async data=>{
+  const target={};
+  await context.renderControlRoom(data,target,false);
+  const table=target.innerHTML.match(/<table class="report-table dashboard-vendor-payments-table">[\s\S]*?<\/table>/)?.[0];
+  assert(table,'Vendor Payments renders a table');
+  return table;
+};
+const cells=table=>[...table.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map(match=>match[1].replace(/<[^>]+>/g,''));
+
+const cloudData={period,customer_page_rows:[]};
+await context._attachDashboardMasterRows(cloudData,period.from,period.to);
+const cloudTable=await renderVendorTable(cloudData);
+assert.match(cloudTable,/>Purchased in Range</);
+assert.doesNotMatch(cloudTable,/>Purchases<|6900/);
+assert.deepEqual(cells(cloudTable),[
+  'Supplier','200','50','6000','0','0','0','0','900',
+  'Total (1)','200','50','6000','0','0','0','0','900',
+]);
+
+// Localhost uses entry arrays. Both date boundaries and payment exclusion apply.
+ledgerSummary={ledgers:{1:entries}};
+const localPurchases=await context._vendorPurchasesInRange([supplier],'2026-11-05','2026-11-05');
+assert.equal(localPurchases.get('1'),80);
+const noPurchases=await context._vendorPurchasesInRange([supplier],'2026-11-03','2026-11-03');
+assert.equal(noPurchases.get('1'),0);
+
+// A missing summary can use the per-supplier ledger, and a missing dated
+// master can still provide purchases without borrowing today's payable.
+ledgerSummary=null;
+hasDatedVendors=false;
+const customData={period,customer_page_rows:[]};
+await context._attachDashboardMasterRows(customData,period.from,period.to);
+assert.deepEqual(cells(await renderVendorTable(customData)),[
+  'Supplier','200','50','—','—','—','—','—','—',
+  'Total (1)','200','50','—','—','—','—','—','—',
+]);
+
+console.log('Dashboard block ranges: grouping, balances, vendor purchases, independent state and PDF date wiring passed.');
