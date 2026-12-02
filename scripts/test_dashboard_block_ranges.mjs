@@ -120,12 +120,14 @@ const cells=table=>[...table.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map(match=>match
 const cloudData={period,customer_page_rows:[]};
 await context._attachDashboardMasterRows(cloudData,period.from,period.to);
 const cloudTable=await renderVendorTable(cloudData);
-assert.match(cloudTable,/>Purchased in Range</);
-assert.doesNotMatch(cloudTable,/>Purchases<|6900/);
-assert.deepEqual(cells(cloudTable),[
-  'Supplier','200','50','6000','0','0','0','0','900',
-  'Total (1)','200','50','6000','0','0','0','0','900',
+assert.deepEqual([...cloudTable.matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map(match=>match[1]),[
+  'Vendor','Purchased in Range','Paid in Range','Payable 0–15 Days','Payable 16–30 Days','Payable 31–45 Days','Payable 45+ Days','Payable',
 ]);
+assert.deepEqual(cells(cloudTable),[
+  'Supplier','200','50','0','0','0','0','900',
+  'Total (1)','200','50','0','0','0','0','900',
+]);
+assert.match(await renderVendorTable({period,vendor_page_rows:[]}),/<td colspan="8" class="empty">No vendors<\/td>/);
 
 // Localhost uses entry arrays. Both date boundaries and payment exclusion apply.
 ledgerSummary={ledgers:{1:entries}};
@@ -141,8 +143,8 @@ hasDatedVendors=false;
 const customData={period,customer_page_rows:[]};
 await context._attachDashboardMasterRows(customData,period.from,period.to);
 assert.deepEqual(cells(await renderVendorTable(customData)),[
-  'Supplier','200','50','—','—','—','—','—','—',
-  'Total (1)','200','50','—','—','—','—','—','—',
+  'Supplier','200','50','—','—','—','—','—',
+  'Total (1)','200','50','—','—','—','—','—',
 ]);
 
 console.log('Dashboard block ranges: grouping, balances, vendor purchases, independent state and PDF date wiring passed.');
